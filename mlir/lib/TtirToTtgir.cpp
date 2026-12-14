@@ -27,8 +27,8 @@ constexpr unsigned kNumWarps = 4;
 
 // 默认布局：每线程连续 sizePerThread 个元素。
 // 若 numel 不能被 32*numWarps 整除，就退化为 sizePerThread=1（布局会重复覆盖，合法）。
-static ttgir::BlockedAttr defaultBlockedFor(MLIRContext *ctx, int64_t numel,
-                                     unsigned numWarps) {
+static ttgir::BlockedAttr
+defaultBlockedFor(MLIRContext *ctx, int64_t numel, unsigned numWarps) {
   unsigned perThread = 1;
   int64_t tile = static_cast<int64_t>(kThreadsPerWarp) * numWarps;
   if (numel > 0 && tile > 0 && numel % tile == 0)
@@ -45,8 +45,14 @@ static Type encodeType(Type t, unsigned numWarps) {
   if (!rt || rt.getEncoding() || rt.getRank() != 1)
     return t; // 非张量 / 已有编码 / 非 1-D：原样返回
   return RankedTensorType::get(
-      rt.getShape(), rt.getElementType(),
-      defaultBlockedFor(rt.getContext(), rt.getNumElements(), numWarps));
+      rt.getShape(), 
+      rt.getElementType(),
+      // 保留前两个，然后挂上 encoding
+      defaultBlockedFor(
+        rt.getContext(), 
+        rt.getNumElements(), 
+        numWarps)
+    );
 }
 
 struct TtirToTtgirPass
@@ -67,12 +73,14 @@ struct TtirToTtgirPass
 
     // ---- 入口断言：不应已有编码 ----
     bool alreadyEncoded = false;
-    f.walk([&](Operation *op) {
-      for (Value r : op->getResults())
-        if (auto rt = dyn_cast<RankedTensorType>(r.getType()))
-          if (rt.getEncoding())
-            alreadyEncoded = true;
-    });
+    f.walk(
+      [&](Operation *op) {
+        for (Value r : op->getResults())
+          if (auto rt = dyn_cast<RankedTensorType>(r.getType()))
+            if (rt.getEncoding())
+              alreadyEncoded = true;
+      }
+    );
     if (alreadyEncoded) {
       f.emitError() << "input already carries encodings; --ttir-to-ttgir "
                        "expects pure TTIR (run it only once)";
@@ -84,25 +92,35 @@ struct TtirToTtgirPass
     SmallVector<Type> ins(fnTy.getInputs().begin(), fnTy.getInputs().end());
     for (Type &t : ins)
       t = encodeType(t, kNumWarps);
+    // MLIR 里的 Type 和 FunctionType 都是不可变对象（Immutable）
+    // 要替换 type，只能新申请（或复用）一个全新的 FunctionType 对象，
+    // 这里用的是 FunctionType 的 get 函数，先查能否存在能复用的，没有再创建。
     f.setType(FunctionType::get(f.getContext(), ins, fnTy.getResults()));
+    // 修改了 func 的 type 之后，还需要修改 Entry Block 的 type
     for (auto [arg, t] : llvm::zip(f.getArguments(), ins))
       arg.setType(t);
 
     // ---- 逐 op 改结果类型 ----
     // SSA 值的类型由定义 op 拥有：改这里，所有使用者立刻看到新类型。
-    f.walk([&](Operation *op) {
-      for (Value r : op->getResults())
-        r.setType(encodeType(r.getType(), kNumWarps));
-    });
+    // 某条指令接收的输入参数（OpOperand），在内存中并没有自己单独的 Type 成员变量，
+    // 用的就是产生这个 Value 的那个 OpResult 或 BlockArgument 的类型！
+    f.walk(
+      [&](Operation *op) {
+        for (Value r : op->getResults())
+          r.setType(encodeType(r.getType(), kNumWarps));
+      }
+    );
 
     // ---- 出口断言：全部带编码 ----
     bool missing = false;
-    f.walk([&](Operation *op) {
-      for (Value r : op->getResults())
-        if (auto rt = dyn_cast<RankedTensorType>(r.getType()))
-          if (!rt.getEncoding())
-            missing = true;
-    });
+    f.walk(
+      [&](Operation *op) {
+        for (Value r : op->getResults())
+          if (auto rt = dyn_cast<RankedTensorType>(r.getType()))
+            if (!rt.getEncoding())
+              missing = true;
+      }
+    );
     if (missing) {
       f.emitError() << "some shaped types still have no encoding after "
                        "--ttir-to-ttgir";
@@ -113,9 +131,13 @@ struct TtirToTtgirPass
 
 extern "C" ::mlir::PassPluginLibraryInfo mlirGetPassPluginInfo() {
   return ::mlir::PassPluginLibraryInfo{
-      MLIR_PLUGIN_API_VERSION, "minittir-passes", "0.1.0", []() {
-        ::mlir::PassRegistration<::minittir::TtirToTtgirPass>();
-      }};
+        MLIR_PLUGIN_API_VERSION, 
+        "minittir-passes", 
+        "0.1.0", 
+        []() {
+          ::mlir::PassRegistration<::minittir::TtirToTtgirPass>();
+        }
+      };
 }
 
 } // namespace minittir

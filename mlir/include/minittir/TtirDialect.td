@@ -11,6 +11,7 @@ def Ttir_Dialect : Dialect {
   let cppNamespace = "::minittir";
   let summary = "minitriton tensor-level IR (no layout, no threads)";
   // 让 tblgen 生成 parseType/printType 的分发骨架（我们的类型实现 mnemonic 解析）
+  // mnemonic: 助记符
   let useDefaultTypePrinterParser = 1;
 }
 
@@ -29,6 +30,8 @@ def Ttir_PtrType : Ttir_Type<"Ptr", "ptr"> {
 }
 
 // 指针类型的类型约束，供 op 的 arguments 使用
+// 这里的 Type 类型表达约束，Ttir_PtrType 继承 Ttir_Type 继承 TypeDef。
+// MLIR 体系中让“类型本体”和“类型约束”当成两个不同概念，方便进行约束组合。
 def Ttir_Ptr : 
   Type<
     CPred<"::llvm::isa<::minittir::PtrType>($_self)">, 

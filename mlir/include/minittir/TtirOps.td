@@ -11,6 +11,8 @@ def Ttir_ProgramIdOp : Ttir_Op<"program_id", [Pure]> {
   let summary = "current program (CTA) id along an axis";
   let arguments = (ins I32Attr:$axis);
   let results = (outs I32:$result);
+  // assemblyFormat 定义的是op 名后面的东西，
+  // 例如 %0 = ttir.program_id axis = 0 : i32，里面的 assemblyFormat 定义的是 ttir.program_id 后面的内容
   let assemblyFormat = "`axis` `=` $axis attr-dict `:` type($result)";
 }
 

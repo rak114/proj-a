@@ -26,6 +26,9 @@ static ParseResult parseUnsignedList(AsmParser &p, SmallVectorImpl<unsigned> &ou
     [&]() -> ParseResult {
       int64_t v = 0;
       if (p.parseInteger(v)) return failure();
+      if (v < 0) 
+        return p.emitError(p.getCurrentLocation(), 
+                           "expected non-negative integer");
       out.push_back(static_cast<unsigned>(v));
       return success();
     }

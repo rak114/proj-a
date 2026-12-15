@@ -125,3 +125,16 @@ def test_addptr_offsets_must_be_integer():
 """,
         "offsets element type must be integer",
     )
+
+def test_ttgir_attr_reject_negative_integer_shape():
+    _expect_reject(
+        """
+        func.func @bad() {
+            %0 = arith.constant 0 : i32
+            %1 = ttir.arange %0, 1024 : i32 -> tensor<1024xi32,
+            #ttgir.blocked<[-8], [32], [4], [0]>>  
+            return
+        }
+        """,
+        "expected non-negative integer"
+    )

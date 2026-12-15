@@ -15,7 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 # GPU 侧（Linux + CUDA）。triton 只有 linux 轮子，macOS 装不上——这是本项目的核心约束。
 gpu = ["triton==3.9.0"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "lit"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

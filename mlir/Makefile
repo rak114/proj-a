@@ -8,6 +8,8 @@ LLVM   ?= /opt/homebrew/opt/llvm@20
 TBLGEN := $(LLVM)/bin/mlir-tblgen
 CXX    := $(LLVM)/bin/clang++
 MLIROP := $(LLVM)/bin/mlir-opt
+LIT    ?= $(shell for c in lit $(HOME)/miniconda3/bin/lit; do \
+	if command -v $$c >/dev/null 2>&1; then echo $$c; exit 0; fi; done; echo lit)
 
 TDINC    := -I$(LLVM)/include -Iinclude/minittir
 CXXFLAGS := $(shell $(LLVM)/bin/llvm-config --cxxflags) -fPIC -fvisibility-inlines-hidden -Wall -Wextra -Wno-unused-parameter
@@ -28,7 +30,7 @@ INCS := $(GEN)/TtirDialect.h.inc $(GEN)/TtirDialect.cpp.inc \
         $(GEN)/TtgirDialect.h.inc $(GEN)/TtgirDialect.cpp.inc \
         $(GEN)/TtgirAttrs.h.inc $(GEN)/TtgirAttrs.cpp.inc
 
-.PHONY: all spike convert print-ir clean
+.PHONY: all check spike convert print-ir clean
 
 all: $(LIB)
 
@@ -82,6 +84,9 @@ $(LIB): $(OBJS)
 	$(CXX) -shared -undefined dynamic_lookup -o $@ $(OBJS)
 
 # ---- 验收 ----
+check: $(LIB)
+	$(LIT) -v tests
+
 spike: $(LIB)
 	$(MLIROP) --load-dialect-plugin=$(LIB) tests/vector_add.ttir.mlir
 	@echo "--- TTGIR（布局属性）---"

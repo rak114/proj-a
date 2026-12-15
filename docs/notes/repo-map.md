@@ -159,7 +159,7 @@ proj-a/
 | `test_hardware.py` | H100/A100 档案差异（4 个） |
 | `test_toolchain.py` | `.ll→.cubin` 可复现、arch 校验 |
 | `test_launch.py` | launcher 可离线验证的部分 |
-| `test_mlir_plugin.py` | stock mlir-opt 能加载我们的插件 |
+| `test_mlir_lit.py` | 驱动 `mlir/tests/` 的全部 `lit` 测试（`FileCheck` + `--verify-diagnostics`） |
 | `test_ref_paged_attention.py` | paged KV 语义（6 个） |
 | `test_gemm_v0.py` | 手写 Triton 基线（需要 triton，本地 skip） |
 

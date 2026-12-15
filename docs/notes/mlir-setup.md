@@ -107,7 +107,7 @@ module {
 }
 ```
 
-已纳入回归：`tests/test_mlir_plugin.py`（没有 mlir-opt 时自动 skip）。
+已纳入回归：`mlir/tests/`（`lit` 套件，由 `make mlir-check` 与 `tests/test_mlir_lit.py` 驱动；没有 mlir-opt 或 lit 时自动 skip）。
 
 ## R1 新增的四个坑（把 TTIR 扩到 6 op + 1 类型时踩到）
 

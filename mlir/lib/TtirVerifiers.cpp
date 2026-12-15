@@ -35,8 +35,9 @@ static LogicalResult requirePtrTensor(Operation *op, Type t, StringRef what,
 }
 
 LogicalResult ProgramIdOp::verify() {
-  if (getAxis() < 0)
-    return emitOpError() << "axis must be >= 0, got " << getAxis();
+  int32_t axis = static_cast<int32_t>(getAxis());
+  if (axis < 0)
+    return emitOpError() << "axis must be >= 0, got " << axis;
   return success();
 }
 

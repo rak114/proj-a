@@ -133,7 +133,7 @@ module {
 | # | 坑 | 现象 | 解法 |
 |---|---|---|---|
 | 12 | 插件 pass **不能用快捷开关** | `Unknown command line argument '--ttir-to-ttgir'` | 用 `--pass-pipeline='builtin.module(func.func(ttir-to-ttgir))'` |
-| 13 | 方言是**按需加载**的 | `storage uniquer isn't initialized: the dialect was likely not loaded` | pass 开头 `ctx->getOrLoadDialect<TtgirDialect>()` |
+| 13 | 方言是**按需加载**的 | `storage uniquer isn't initialized: the dialect was likely not loaded` | pass 重写 `getDependentDialects` 注册 `TtgirDialect`（比在 `runOnOperation` 里 `getOrLoadDialect` 更规范，且多线程安全） |
 | 14 | pass 带 `Option<>` 成员时不可拷贝 | `call to implicitly-deleted copy constructor`（`PassRegistration<T>` 需要拷贝） | 先写死参数，或用 `Option` 之外的手段；R2 直接硬编码 numWarps=4 |
 
 另外一条经验：**SSA 值的类型由定义 op 拥有**，所以"给所有 tensor 挂编码"只需

@@ -6,6 +6,7 @@
 // 两个断言（S2 的全局部分）：
 //   入口：输入里不能已有 encoding（否则重复转换会叠加编码，静默产生垃圾）
 //   出口：转换后每个 shaped 类型都必须有 encoding（防漏改）
+#include "minittir/Passes.h"
 #include "minittir/TtirOps.h"
 #include "minittir/TtgirAttrs.h"
 #include "minittir/TtgirDialect.h"
@@ -13,7 +14,6 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Pass/Pass.h"
-#include "mlir/Tools/Plugins/PassPlugin.h"
 #include "llvm/ADT/STLExtras.h"
 
 using namespace mlir;
@@ -64,12 +64,14 @@ struct TtirToTtgirPass
     return "attach blocked layouts to all shaped types (TTIR -> TTGIR)";
   }
 
+  // 声明依赖方言：PassManager 会在多线程运行前自动加载 ttgir，
+  // 避免在 runOnOperation() 里手动 getOrLoadDialect（多线程下修改 Context 不安全）。
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<ttgir::TtgirDialect>();
+  }
+
   void runOnOperation() override {
     func::FuncOp f = getOperation();
-
-    // 关键：方言是按需加载的。输入是纯 TTIR 时 ttgir 还没被加载，
-    // 直接 BlockedAttr::get() 会因 storage uniquer 未初始化而崩溃。
-    (void)f.getContext()->getOrLoadDialect<ttgir::TtgirDialect>();
 
     // ---- 入口断言：不应已有编码 ----
     bool alreadyEncoded = false;
@@ -129,15 +131,8 @@ struct TtirToTtgirPass
   }
 };
 
-extern "C" ::mlir::PassPluginLibraryInfo mlirGetPassPluginInfo() {
-  return ::mlir::PassPluginLibraryInfo{
-        MLIR_PLUGIN_API_VERSION, 
-        "minittir-passes", 
-        "0.1.0", 
-        []() {
-          ::mlir::PassRegistration<::minittir::TtirToTtgirPass>();
-        }
-      };
+void registerTtirToTtgirPass() {
+  ::mlir::PassRegistration<::minittir::TtirToTtgirPass>();
 }
 
 } // namespace minittir

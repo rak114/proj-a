@@ -18,7 +18,7 @@ INC      := -I$(LLVM)/include -Iinclude -Ibuild/inc
 GEN := build/inc/minittir
 LIB := build/libminittir.dylib
 SRCS := lib/TtirDialect.cpp lib/TtirVerifiers.cpp lib/TtgirDialect.cpp \
-        lib/TtirToTtgir.cpp lib/Plugin.cpp
+        lib/TtirToTtgir.cpp lib/TtgirToLLVM.cpp lib/Plugin.cpp
 OBJS := $(patsubst lib/%.cpp,build/%.o,$(SRCS))
 
 TD_DIALECT := include/minittir/TtirDialect.td

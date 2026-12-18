@@ -1,12 +1,17 @@
 // TTGIR -> LLVM/NVVM dialect（R3）。
 //
 // 采用 MLIR 标准 Dialect Conversion 三件套：
-//   1. TypeConverter   ：类型翻译表（!ttir.ptr<T> -> !llvm.ptr<1>；S2 再加 blocked tensor -> struct）
+//   1. TypeConverter   ：类型翻译表
+//        !ttir.ptr<T>                                        -> !llvm.ptr<1>
+//        tensor<N x T, #ttgir.blocked<[spt], [tpw], [wpc], [0]>> -> !llvm.struct<(elemTy × spt)>
 //   2. ConversionTarget：合法性裁判（只放行 llvm / nvvm，强制消掉 ttir / func / arith）
 //   3. ConversionPattern：逐条算子的改写规则
 //
-// 当前范围（R3-S1）：函数壳（ptx_kernelcc）+ global 指针 + program_id + 标量 constant/muli。
+// 当前进度：
+//   - R3-S1：函数壳（ptx_kernelcc）+ global 指针 + program_id + 标量 constant/muli
+//   - R3-S2：blocked 布局兑现（pack/unpack）+ arange/splat + 张量 cmpi/addf
 #include "minittir/Passes.h"
+#include "minittir/TtgirAttrs.h"
 #include "minittir/TtirDialect.h"
 #include "minittir/TtirOps.h"
 #include "minittir/TtirTypes.h"
@@ -16,6 +21,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 
@@ -28,20 +34,80 @@ namespace {
 // GPU global memory 地址空间号（PTX / NVPTX 约定：1 = global，3 = shared）。
 constexpr unsigned kGlobalAddrSpace = 1;
 
+// ---- 布局工具：把每线程 spt 个标量打包进 / 拆出 !llvm.struct<...> ----
+// 与上游 Triton 的 packLLElements / unpackLLElements 同源：
+// struct 是纯 SSA 寄存器值，llc 会拆回独立寄存器，零内存开销。
+
+static Value packElements(OpBuilder &b, Location loc, Type structTy,
+                          ArrayRef<Value> elems) {
+  Value s = b.create<LLVM::UndefOp>(loc, structTy);
+  for (auto [i, v] : llvm::enumerate(elems))
+    s = b.create<LLVM::InsertValueOp>(loc, s, v,
+                                      ArrayRef<int64_t>{static_cast<int64_t>(i)});
+  return s;
+}
+
+static SmallVector<Value> unpackElements(OpBuilder &b, Location loc,
+                                         Value structVal) {
+  auto structTy = cast<LLVM::LLVMStructType>(structVal.getType());
+  unsigned n = structTy.getBody().size();
+  SmallVector<Value> out;
+  out.reserve(n);
+  for (unsigned i = 0; i < n; ++i)
+    out.push_back(b.create<LLVM::ExtractValueOp>(
+        loc, structVal, ArrayRef<int64_t>{static_cast<int64_t>(i)}));
+  return out;
+}
+
+static LLVM::ICmpPredicate convertCmpIPredicate(arith::CmpIPredicate p) {
+  switch (p) {
+  case arith::CmpIPredicate::eq:  return LLVM::ICmpPredicate::eq;
+  case arith::CmpIPredicate::ne:  return LLVM::ICmpPredicate::ne;
+  case arith::CmpIPredicate::slt: return LLVM::ICmpPredicate::slt;
+  case arith::CmpIPredicate::sle: return LLVM::ICmpPredicate::sle;
+  case arith::CmpIPredicate::sgt: return LLVM::ICmpPredicate::sgt;
+  case arith::CmpIPredicate::sge: return LLVM::ICmpPredicate::sge;
+  case arith::CmpIPredicate::ult: return LLVM::ICmpPredicate::ult;
+  case arith::CmpIPredicate::ule: return LLVM::ICmpPredicate::ule;
+  case arith::CmpIPredicate::ugt: return LLVM::ICmpPredicate::ugt;
+  case arith::CmpIPredicate::uge: return LLVM::ICmpPredicate::uge;
+  }
+  llvm_unreachable("unhandled arith::CmpIPredicate");
+}
+
 // ---- 零件 1：TypeConverter（类型翻译表）----
-// 注意：MLIR 按「后注册优先」匹配规则，所以兜底的恒等规则必须最先注册。
+// 不注册盲目兜底的 Type -> Type，确保无编码张量等非法类型一定被拦截。
 struct TtgirTypeConverter : public TypeConverter {
   TtgirTypeConverter() {
-    addConversion([](Type t) { return t; });
-    addConversion(
-      [](PtrType ptr) -> Type {
-        return LLVM::LLVMPointerType::get(ptr.getContext(), kGlobalAddrSpace);
-      }
-    );
+    addConversion([](IntegerType t) { return t; });
+    addConversion([](FloatType t) { return t; });
+    addConversion([](LLVM::LLVMPointerType t) { return t; });
+    addConversion([](LLVM::LLVMStructType t) { return t; });
+    addConversion([](PtrType ptr) -> Type {
+      return LLVM::LLVMPointerType::get(ptr.getContext(), kGlobalAddrSpace);
+    });
+    addConversion([this](RankedTensorType rt) -> Type {
+      auto blocked = dyn_cast_or_null<ttgir::BlockedAttr>(rt.getEncoding());
+      if (!blocked || rt.getRank() != 1 || !rt.hasStaticShape())
+        return {};
+      unsigned spt = blocked.getSizePerThread()[0];
+      unsigned tpw = blocked.getThreadsPerWarp()[0];
+      unsigned wpc = blocked.getWarpsPerCTA()[0];
+      // 单 tile 覆盖检查：避免线程总数 × 每线程元素数覆盖不了整个张量而静默丢元素
+      if (static_cast<int64_t>(spt) * tpw * wpc < rt.getDimSize(0))
+        return {};
+      Type elemTy = convertType(rt.getElementType());
+      if (!elemTy)
+        return {};
+      SmallVector<Type> fields(spt, elemTy);
+      return LLVM::LLVMStructType::getLiteral(rt.getContext(), fields);
+    });
   }
 };
 
-// ---- 零件 3：OpConversionPattern（R3-S1 的 5 条小规则）----
+// ---- 零件 3：OpConversionPattern ----
+//
+// ==== R3-S1：函数壳与标量 ====
 
 // func.func @k(%a: !ttir.ptr<f32>, ...) -> llvm.func ptx_kernelcc @k(%a: !llvm.ptr<1>, ...)
 struct FuncOpLowering : public OpConversionPattern<func::FuncOp> {
@@ -135,6 +201,127 @@ struct ScalarMulILowering : public OpConversionPattern<arith::MulIOp> {
   }
 };
 
+// ==== R3-S2：blocked 布局兑现（每线程 spt 个标量打包成 struct）====
+
+// ttir.arange %start, N -> 当前线程的 spt 个连续偏移：start + tid.x * spt + i
+struct ArangeOpLowering : public OpConversionPattern<ArangeOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(ArangeOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto resTy = dyn_cast_or_null<LLVM::LLVMStructType>(
+        typeConverter->convertType(op.getType()));
+    if (!resTy)
+      return rewriter.notifyMatchFailure(op, "result must have 1-D #ttgir.blocked encoding");
+
+    Location loc = op.getLoc();
+    Type i32Ty = rewriter.getI32Type();
+    unsigned spt = resTy.getBody().size();
+
+    Value tid = rewriter.create<NVVM::ThreadIdXOp>(loc, i32Ty);
+    Value tidOffset = tid;
+    if (spt != 1) {
+      Value cSpt = rewriter.create<LLVM::ConstantOp>(loc, i32Ty,
+                                                     rewriter.getI32IntegerAttr(spt));
+      tidOffset = rewriter.create<LLVM::MulOp>(loc, tid, cSpt);
+    }
+    Value threadBase = rewriter.create<LLVM::AddOp>(loc, adaptor.getStart(), tidOffset);
+
+    SmallVector<Value> elems;
+    elems.reserve(spt);
+    for (unsigned i = 0; i < spt; ++i) {
+      if (i == 0) {
+        elems.push_back(threadBase);
+      } else {
+        Value ci = rewriter.create<LLVM::ConstantOp>(loc, i32Ty,
+                                                     rewriter.getI32IntegerAttr(i));
+        elems.push_back(rewriter.create<LLVM::AddOp>(loc, threadBase, ci));
+      }
+    }
+
+    rewriter.replaceOp(op, packElements(rewriter, loc, resTy, elems));
+    return success();
+  }
+};
+
+// ttir.splat %val -> 把标量复制 spt 份打包进 struct
+struct SplatOpLowering : public OpConversionPattern<SplatOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(SplatOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto resTy = dyn_cast_or_null<LLVM::LLVMStructType>(
+        typeConverter->convertType(op.getType()));
+    if (!resTy)
+      return rewriter.notifyMatchFailure(op, "result must have 1-D #ttgir.blocked encoding");
+
+    unsigned spt = resTy.getBody().size();
+    SmallVector<Value> elems(spt, adaptor.getValue());
+    rewriter.replaceOp(op, packElements(rewriter, op.getLoc(), resTy, elems));
+    return success();
+  }
+};
+
+// 张量 arith.cmpi -> 拆包 -> 逐元素做 spt 次 llvm.icmp -> 打包
+struct TensorCmpILowering : public OpConversionPattern<arith::CmpIOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(arith::CmpIOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    if (!isa<RankedTensorType>(op.getType()))
+      return rewriter.notifyMatchFailure(op, "not a tensor cmpi");
+    auto resTy = dyn_cast_or_null<LLVM::LLVMStructType>(
+        typeConverter->convertType(op.getType()));
+    if (!resTy)
+      return rewriter.notifyMatchFailure(op, "result must have 1-D #ttgir.blocked encoding");
+
+    Location loc = op.getLoc();
+    auto lhs = unpackElements(rewriter, loc, adaptor.getLhs());
+    auto rhs = unpackElements(rewriter, loc, adaptor.getRhs());
+    if (lhs.size() != rhs.size() || lhs.size() != resTy.getBody().size())
+      return rewriter.notifyMatchFailure(op, "layout element count mismatch");
+
+    LLVM::ICmpPredicate pred = convertCmpIPredicate(op.getPredicate());
+    SmallVector<Value> elems;
+    elems.reserve(lhs.size());
+    for (auto [l, r] : llvm::zip(lhs, rhs))
+      elems.push_back(rewriter.create<LLVM::ICmpOp>(loc, pred, l, r));
+
+    rewriter.replaceOp(op, packElements(rewriter, loc, resTy, elems));
+    return success();
+  }
+};
+
+// 张量 arith.addf -> 拆包 -> 逐元素做 spt 次 llvm.fadd -> 打包
+struct TensorAddFLowering : public OpConversionPattern<arith::AddFOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(arith::AddFOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    if (!isa<RankedTensorType>(op.getType()))
+      return rewriter.notifyMatchFailure(op, "not a tensor addf");
+    auto resTy = dyn_cast_or_null<LLVM::LLVMStructType>(
+        typeConverter->convertType(op.getType()));
+    if (!resTy)
+      return rewriter.notifyMatchFailure(op, "result must have 1-D #ttgir.blocked encoding");
+
+    Location loc = op.getLoc();
+    auto lhs = unpackElements(rewriter, loc, adaptor.getLhs());
+    auto rhs = unpackElements(rewriter, loc, adaptor.getRhs());
+    if (lhs.size() != rhs.size() || lhs.size() != resTy.getBody().size())
+      return rewriter.notifyMatchFailure(op, "layout element count mismatch");
+
+    SmallVector<Value> elems;
+    elems.reserve(lhs.size());
+    for (auto [l, r] : llvm::zip(lhs, rhs))
+      elems.push_back(
+          rewriter.create<LLVM::FAddOp>(loc, l, r, LLVM::FastmathFlags::none));
+
+    rewriter.replaceOp(op, packElements(rewriter, loc, resTy, elems));
+    return success();
+  }
+};
+
 // ---- Pass 壳（挂在 ModuleOp 上，因为要改写 func.func 本身）----
 struct TtgirToLLVMPass
     : public PassWrapper<TtgirToLLVMPass, OperationPass<ModuleOp>> {
@@ -163,7 +350,9 @@ struct TtgirToLLVMPass
 
     RewritePatternSet patterns(ctx);
     patterns.add<FuncOpLowering, ReturnOpLowering, ProgramIdOpLowering,
-                 ScalarConstantLowering, ScalarMulILowering>(typeConverter, ctx);
+                 ScalarConstantLowering, ScalarMulILowering,
+                 ArangeOpLowering, SplatOpLowering,
+                 TensorCmpILowering, TensorAddFLowering>(typeConverter, ctx);
 
     if (failed(applyFullConversion(getOperation(), target, std::move(patterns))))
       return signalPassFailure();

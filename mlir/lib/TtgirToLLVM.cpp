@@ -10,6 +10,7 @@
 // 当前进度：
 //   - R3-S1：函数壳（ptx_kernelcc）+ global 指针 + program_id + 标量 constant/muli
 //   - R3-S2：blocked 布局兑现（pack/unpack）+ arange/splat + 张量 cmpi/addf
+//   - R3-S3：访存（addptr -> GEP，load/store -> scf.if + llvm.load/store），整份 vector_add 打通
 #include "minittir/Passes.h"
 #include "minittir/TtgirAttrs.h"
 #include "minittir/TtirDialect.h"
@@ -20,6 +21,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Pass/Pass.h"
@@ -322,6 +324,127 @@ struct TensorAddFLowering : public OpConversionPattern<arith::AddFOp> {
   }
 };
 
+// ==== R3-S3：访存算子（指针算术 + mask 保护的安全读写）====
+
+// ttir.addptr %base, %offs -> 拆包偏移 -> spt 次 llvm.getelementptr -> 打包指针 struct
+// 关键配合：adaptor.getBase() 已是不透明指针 !llvm.ptr<1>，
+//          而步长元素类型（如 f32）必须从原始 op.getBase().getType() 的 PtrType 里取！
+struct AddPtrOpLowering : public OpConversionPattern<AddPtrOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(AddPtrOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto resTy = dyn_cast_or_null<LLVM::LLVMStructType>(
+        typeConverter->convertType(op.getType()));
+    if (!resTy)
+      return rewriter.notifyMatchFailure(op, "result must have 1-D #ttgir.blocked encoding");
+
+    auto origBasePtrTy = dyn_cast<PtrType>(op.getBase().getType());
+    if (!origBasePtrTy)
+      return rewriter.notifyMatchFailure(op, "base must be !ttir.ptr");
+    Type pointeeTy = typeConverter->convertType(origBasePtrTy.getPointee());
+    if (!pointeeTy)
+      return rewriter.notifyMatchFailure(op, "unsupported pointee type");
+
+    Location loc = op.getLoc();
+    Value basePtr = adaptor.getBase();
+    Type ptrTy = basePtr.getType();
+    auto offs = unpackElements(rewriter, loc, adaptor.getOffsets());
+    if (offs.size() != resTy.getBody().size())
+      return rewriter.notifyMatchFailure(op, "layout element count mismatch");
+
+    SmallVector<Value> ptrs;
+    ptrs.reserve(offs.size());
+    for (Value off : offs)
+      ptrs.push_back(
+          rewriter.create<LLVM::GEPOp>(loc, ptrTy, pointeeTy, basePtr, ValueRange{off}));
+
+    rewriter.replaceOp(op, packElements(rewriter, loc, resTy, ptrs));
+    return success();
+  }
+};
+
+// ttir.load %ptrs, %mask {other} -> spt 次 `scf.if %m { llvm.load } else { other }` -> 打包
+// 为什么不能先 load 再 select：越界地址在 GPU 上会直接触发 illegal memory access。
+// 用 scf.if 表达条件访存，后续交给官方 --convert-scf-to-cf --convert-cf-to-llvm 降成条件跳转。
+struct LoadOpLowering : public OpConversionPattern<LoadOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(LoadOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto resTy = dyn_cast_or_null<LLVM::LLVMStructType>(
+        typeConverter->convertType(op.getType()));
+    if (!resTy)
+      return rewriter.notifyMatchFailure(op, "result must have 1-D #ttgir.blocked encoding");
+
+    Location loc = op.getLoc();
+    auto ptrs = unpackElements(rewriter, loc, adaptor.getPtrs());
+    auto masks = unpackElements(rewriter, loc, adaptor.getMask());
+    if (ptrs.size() != masks.size() || ptrs.size() != resTy.getBody().size())
+      return rewriter.notifyMatchFailure(op, "layout element count mismatch");
+
+    Type elemTy = resTy.getBody().front();
+    double otherValNum = op.getOther().convertToDouble();
+    TypedAttr otherAttr;
+    if (isa<FloatType>(elemTy))
+      otherAttr = rewriter.getFloatAttr(elemTy, otherValNum);
+    else if (isa<IntegerType>(elemTy))
+      otherAttr = rewriter.getIntegerAttr(elemTy, static_cast<int64_t>(otherValNum));
+    else
+      return rewriter.notifyMatchFailure(op, "unsupported load element type for 'other'");
+    Value otherVal = rewriter.create<LLVM::ConstantOp>(loc, elemTy, otherAttr);
+
+    SmallVector<Value> loaded;
+    loaded.reserve(ptrs.size());
+    for (size_t i = 0; i < ptrs.size(); ++i) {
+      Value ptr = ptrs[i];
+      Value mask = masks[i];
+      auto ifOp = rewriter.create<scf::IfOp>(
+          loc, mask,
+          [&](OpBuilder &b, Location l) {
+            Value v = b.create<LLVM::LoadOp>(l, elemTy, ptr);
+            b.create<scf::YieldOp>(l, v);
+          },
+          [&](OpBuilder &b, Location l) {
+            b.create<scf::YieldOp>(l, otherVal);
+          });
+      loaded.push_back(ifOp.getResult(0));
+    }
+
+    rewriter.replaceOp(op, packElements(rewriter, loc, resTy, loaded));
+    return success();
+  }
+};
+
+// ttir.store %val, %ptrs, %mask -> spt 次 `scf.if %m { llvm.store }`
+struct StoreOpLowering : public OpConversionPattern<StoreOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(StoreOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto vals = unpackElements(rewriter, loc, adaptor.getValue());
+    auto ptrs = unpackElements(rewriter, loc, adaptor.getPtrs());
+    auto masks = unpackElements(rewriter, loc, adaptor.getMask());
+    if (vals.size() != ptrs.size() || vals.size() != masks.size())
+      return rewriter.notifyMatchFailure(op, "layout element count mismatch");
+
+    for (size_t i = 0; i < vals.size(); ++i) {
+      Value val = vals[i];
+      Value ptr = ptrs[i];
+      Value mask = masks[i];
+      rewriter.create<scf::IfOp>(
+          loc, mask, [&](OpBuilder &b, Location l) {
+            b.create<LLVM::StoreOp>(l, val, ptr);
+            b.create<scf::YieldOp>(l);
+          });
+    }
+
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 // ---- Pass 壳（挂在 ModuleOp 上，因为要改写 func.func 本身）----
 struct TtgirToLLVMPass
     : public PassWrapper<TtgirToLLVMPass, OperationPass<ModuleOp>> {
@@ -335,7 +458,7 @@ struct TtgirToLLVMPass
   // 声明依赖方言：MLIR 会在 runOnOperation 之前自动加载它们，
   // 比在 pass 里手动 getOrLoadDialect 更规范。
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<LLVM::LLVMDialect, NVVM::NVVMDialect>();
+    registry.insert<LLVM::LLVMDialect, NVVM::NVVMDialect, scf::SCFDialect>();
   }
 
   void runOnOperation() override {
@@ -344,7 +467,7 @@ struct TtgirToLLVMPass
 
     // ---- 零件 2：ConversionTarget（合法性裁判）----
     ConversionTarget target(*ctx);
-    target.addLegalDialect<LLVM::LLVMDialect, NVVM::NVVMDialect>();
+    target.addLegalDialect<LLVM::LLVMDialect, NVVM::NVVMDialect, scf::SCFDialect>();
     target.addLegalOp<ModuleOp>();
     target.addIllegalDialect<TtirDialect, func::FuncDialect, arith::ArithDialect>();
 
@@ -352,7 +475,8 @@ struct TtgirToLLVMPass
     patterns.add<FuncOpLowering, ReturnOpLowering, ProgramIdOpLowering,
                  ScalarConstantLowering, ScalarMulILowering,
                  ArangeOpLowering, SplatOpLowering,
-                 TensorCmpILowering, TensorAddFLowering>(typeConverter, ctx);
+                 TensorCmpILowering, TensorAddFLowering,
+                 AddPtrOpLowering, LoadOpLowering, StoreOpLowering>(typeConverter, ctx);
 
     if (failed(applyFullConversion(getOperation(), target, std::move(patterns))))
       return signalPassFailure();

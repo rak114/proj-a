@@ -8,6 +8,9 @@ LLVM   ?= /opt/homebrew/opt/llvm@20
 TBLGEN := $(LLVM)/bin/mlir-tblgen
 CXX    := $(LLVM)/bin/clang++
 MLIROP := $(LLVM)/bin/mlir-opt
+MLIRTR := $(LLVM)/bin/mlir-translate
+LLC    := $(LLVM)/bin/llc
+ARCH   ?= sm_90
 LIT    ?= $(shell for c in lit $(HOME)/miniconda3/bin/lit; do \
 	if command -v $$c >/dev/null 2>&1; then echo $$c; exit 0; fi; done; echo lit)
 
@@ -30,7 +33,7 @@ INCS := $(GEN)/TtirDialect.h.inc $(GEN)/TtirDialect.cpp.inc \
         $(GEN)/TtgirDialect.h.inc $(GEN)/TtgirDialect.cpp.inc \
         $(GEN)/TtgirAttrs.h.inc $(GEN)/TtgirAttrs.cpp.inc
 
-.PHONY: all check spike convert print-ir clean
+.PHONY: all check spike convert llvm ptx print-ir clean
 
 all: $(LIB)
 
@@ -95,6 +98,19 @@ spike: $(LIB)
 convert: $(LIB)
 	$(MLIROP) --load-dialect-plugin=$(LIB) --load-pass-plugin=$(LIB) \
 	  --pass-pipeline='builtin.module(func.func(ttir-to-ttgir))' tests/vector_add.ttir.mlir
+
+PIPELINE := builtin.module(func.func(ttir-to-ttgir),ttgir-to-llvm,convert-scf-to-cf,convert-cf-to-llvm,reconcile-unrealized-casts)
+
+llvm: $(LIB)
+	$(MLIROP) --load-dialect-plugin=$(LIB) --load-pass-plugin=$(LIB) \
+	  --pass-pipeline='$(PIPELINE)' tests/vector_add.ttir.mlir \
+	  | $(MLIRTR) --mlir-to-llvmir
+
+ptx: $(LIB)
+	$(MLIROP) --load-dialect-plugin=$(LIB) --load-pass-plugin=$(LIB) \
+	  --pass-pipeline='$(PIPELINE)' tests/vector_add.ttir.mlir \
+	  | $(MLIRTR) --mlir-to-llvmir \
+	  | $(LLC) -mtriple=nvptx64-nvidia-cuda -mcpu=$(ARCH) -O3 -o -
 
 print-ir: $(LIB)
 	$(MLIROP) --load-dialect-plugin=$(LIB) tests/vector_add.ttir.mlir --mlir-print-op-generic

@@ -169,7 +169,9 @@ class Driver:
         """加载 cubin（也可加载 PTX 文本，驱动会 JIT）。"""
         if not image:
             raise CudaError("模块镜像为空")
-        buf = ctypes.create_string_buffer(image, len(image))
+        # 不传第二参数 len(image)：create_string_buffer(image) 会保留 ELF 中间的 \0，
+        # 同时在末尾补一个 \0，使需要 NUL 结尾的 PTX 文本也能直接被驱动 JIT 加载。
+        buf = ctypes.create_string_buffer(image)
         mod = c_void_p()
         self._check(self.lib.cuModuleLoadData(byref(mod), ctypes.cast(buf, c_void_p)), "cuModuleLoadData")
         self._keepalive = buf  # 防止缓冲区被回收

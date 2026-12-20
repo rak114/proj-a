@@ -31,11 +31,12 @@ FIXTURE = ROOT / "tests" / "fixtures" / "hello.ll"
 
 def ensure_cubin(arch: str) -> Path:
     """按架构取产物；不存在就现编（cubin 不能跨架构复用）。"""
-    cubin = toolchain.default_outdir(arch, ROOT) / "hello.cubin"
+    outdir = toolchain.default_outdir(arch, ROOT / "build")
+    cubin = outdir / "hello.cubin"
     if cubin.exists():
         return cubin
     print(f"[hello] 未找到 {cubin}，按 {arch} 构建…")
-    return toolchain.build(FIXTURE, toolchain.default_outdir(arch, ROOT), arch=arch).cubin
+    return toolchain.build(FIXTURE, outdir, arch=arch).cubin
 
 
 def main(argv=None) -> int:

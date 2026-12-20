@@ -61,14 +61,24 @@ def ensure_ll(mlir_path: Path, ll_path: Path, explicit_ll: bool) -> Path:
         ) from err
 
 
-def ensure_cubin(ll_path: Path, arch: str) -> Path:
-    """按架构编出 .cubin；若 .ll 更新则自动重编，避免用到过期缓存。"""
-    outdir = toolchain.default_outdir(arch, ROOT)
+def ensure_artifacts(ll_path: Path, arch: str, ptx_only: bool) -> tuple[Path, Path | None]:
+    """按架构编出 .ptx（以及可选 .cubin）；若 .ll 更新则自动重编，避免用到过期缓存。"""
+    outdir = toolchain.default_outdir(arch, ROOT / "build")
+    ptx = outdir / f"{ll_path.stem}.ptx"
     cubin = outdir / f"{ll_path.stem}.cubin"
-    if cubin.exists() and cubin.stat().st_mtime >= ll_path.stat().st_mtime:
-        return cubin
-    print(f"[vecadd] 按 {arch} 构建 {cubin}…")
-    return toolchain.build(ll_path, outdir, arch=arch).cubin
+    ll_mtime = ll_path.stat().st_mtime
+
+    if ptx_only:
+        if not ptx.exists() or ptx.stat().st_mtime < ll_mtime:
+            print(f"[vecadd] 按 {arch} 构建 {ptx}（跳过 ptxas，走驱动 JIT）…")
+            toolchain.ll_to_ptx(ll_path, ptx, arch=arch)
+        return ptx, None
+
+    if not cubin.exists() or cubin.stat().st_mtime < ll_mtime or not ptx.exists():
+        print(f"[vecadd] 按 {arch} 构建 {cubin}…")
+        res = toolchain.build(ll_path, outdir, arch=arch)
+        return res.ptx, res.cubin
+    return ptx, cubin
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -76,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mlir", type=Path, default=DEFAULT_MLIR, help="输入 TTIR 文件")
     ap.add_argument("--ll", type=Path, default=None, help="直接使用已生成的 .ll（跳过 MLIR 阶段）")
     ap.add_argument("--emit-only", action="store_true", help="只编译产出 .ll，不上卡")
+    ap.add_argument("--ptx", action="store_true", help="直接让驱动 JIT 加载 PTX（跳过 ptxas；容器 CUDA 高于驱动时有用）")
     ap.add_argument("--arch", default=None, help="sm_90(H100) / sm_80(A100)；默认按设备推断")
     ap.add_argument("--n", type=int, default=4099, help="向量长度（默认 4099：非 1024 整数倍，顺带测 mask 边界）")
     args = ap.parse_args(argv)
@@ -114,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[vecadd] arch={arch}（检测={detected}，档案={resolve(detected).name if detected in ('sm_80', 'sm_90') else '未知'}）")
 
     try:
-        cubin = ensure_cubin(ll_path, arch)
+        ptx, cubin = ensure_artifacts(ll_path, arch, ptx_only=args.ptx)
     except toolchain.ToolchainError as e:
         print(f"[vecadd] FAIL: {e}", file=sys.stderr)
         return 2
@@ -131,7 +142,24 @@ def main(argv: list[str] | None = None) -> int:
 
     ctx = drv.create_context()
     try:
-        mod = drv.load_module(cubin.read_bytes())
+        if cubin is not None:
+            try:
+                mod = drv.load_module(cubin.read_bytes())
+                loaded_kind = f"cubin ({cubin.name})"
+            except launch.CudaError as e:
+                if "INVALID_IMAGE" not in str(e):
+                    raise
+                print(
+                    f"[vecadd] 注意：{e}\n"
+                    "         常见原因：容器内 ptxas 版本高于宿主机驱动（如 CUDA 13.0 vs driver 12.2）。\n"
+                    f"         改用驱动 JIT 直接加载 {ptx.name}…",
+                    file=sys.stderr,
+                )
+                mod = drv.load_module(ptx.read_bytes())
+                loaded_kind = f"PTX JIT ({ptx.name})"
+        else:
+            mod = drv.load_module(ptx.read_bytes())
+            loaded_kind = f"PTX JIT ({ptx.name})"
         fn = drv.get_function(mod, KERNEL_NAME)
 
         d_a = d_b = d_c = None
@@ -166,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
         for i in range(n)
         if abs(host_c[i] - (host_a[i] + host_b[i])) > 1e-5
     ]
-    print(f"[vecadd] grid={grid} block={block} n={n}")
+    print(f"[vecadd] 镜像={loaded_kind} grid={grid} block={block} n={n}")
     print(f"[vecadd] 前 6 个输出: {[round(host_c[i], 3) for i in range(min(6, n))]}")
     print(f"[vecadd] 尾 3 个输出: {[round(host_c[i], 3) for i in range(max(0, n - 3), n)]}")
     if bad:

@@ -93,6 +93,8 @@ class Driver:
         L.cuMemAlloc_v2.restype = c_int
         L.cuMemFree_v2.argtypes = [ctypes.c_uint64]
         L.cuMemFree_v2.restype = c_int
+        L.cuMemcpyHtoD_v2.argtypes = [ctypes.c_uint64, c_void_p, c_size_t]
+        L.cuMemcpyHtoD_v2.restype = c_int
         L.cuMemcpyDtoH_v2.argtypes = [c_void_p, ctypes.c_uint64, c_size_t]
         L.cuMemcpyDtoH_v2.restype = c_int
         L.cuLaunchKernel.argtypes = [
@@ -185,6 +187,12 @@ class Driver:
 
     def free(self, ptr: ctypes.c_uint64) -> None:
         self.lib.cuMemFree_v2(ptr)
+
+    def memcpy_htod(self, dst_ptr: ctypes.c_uint64, src, nbytes: int) -> None:
+        self._check(
+            self.lib.cuMemcpyHtoD_v2(dst_ptr, ctypes.cast(src, c_void_p), nbytes),
+            "cuMemcpyHtoD",
+        )
 
     def memcpy_dtoh(self, dst, src_ptr: ctypes.c_uint64, nbytes: int) -> None:
         self._check(self.lib.cuMemcpyDtoH_v2(ctypes.cast(dst, c_void_p), src_ptr, nbytes), "cuMemcpyDtoH")

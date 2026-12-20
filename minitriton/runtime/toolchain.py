@@ -9,6 +9,7 @@ cubin 与架构绑定，PTX 才向上兼容（sm_80 的 PTX 能被 sm_90 驱动 
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -19,12 +20,17 @@ __all__ = [
     "ToolchainError",
     "find_llc",
     "find_ptxas",
+    "find_mlir_opt",
+    "find_mlir_translate",
+    "find_mlir_plugin",
+    "mlir_to_ll",
     "ll_to_ptx",
     "ptx_to_cubin",
     "build",
     "default_outdir",
     "DEFAULT_TRIPLE",
     "DEFAULT_ARCH",
+    "DEFAULT_MLIR_PIPELINE",
     "SUPPORTED_ARCHES",
 ]
 
@@ -32,6 +38,15 @@ DEFAULT_TRIPLE = "nvptx64-nvidia-cuda"
 DEFAULT_ARCH = "sm_90"  # H100
 # A100 = sm_80；两者产物不能互换
 SUPPORTED_ARCHES = ("sm_80", "sm_90", "sm_90a")
+DEFAULT_MLIR_PIPELINE = (
+    "builtin.module("
+    "func.func(ttir-to-ttgir),"
+    "ttgir-to-llvm,"
+    "convert-scf-to-cf,"
+    "convert-cf-to-llvm,"
+    "reconcile-unrealized-casts"
+    ")"
+)
 
 
 class ToolchainError(RuntimeError):
@@ -68,6 +83,73 @@ def find_ptxas() -> str:
         "  - 装 CUDA toolkit 后 ptxas 在 $CUDA_HOME/bin\n"
         "  - 或 pip install triton（wheel 自带 ptxas，本项目默认走这条）"
     )
+
+
+def _find_llvm_tool(name: str, hint: str) -> str:
+    llvm_root = Path(os.environ.get("LLVM", "/opt/homebrew/opt/llvm@20"))
+    cand = llvm_root / "bin" / name
+    if cand.exists():
+        return str(cand)
+    p = shutil.which(name)
+    if p:
+        return p
+    raise ToolchainError(f"找不到 {name}。\n  - {hint}")
+
+
+def find_mlir_opt() -> str:
+    return _find_llvm_tool("mlir-opt", "Mac 上 brew install llvm@20（或设环境变量 LLVM=/path/to/llvm）")
+
+
+def find_mlir_translate() -> str:
+    return _find_llvm_tool("mlir-translate", "Mac 上 brew install llvm@20（或设环境变量 LLVM=/path/to/llvm）")
+
+
+def find_mlir_plugin(root: Path | None = None) -> Path:
+    repo = Path(root) if root is not None else Path(__file__).resolve().parent.parent.parent
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    plugin = repo / "mlir" / "build" / f"libminittir{ext}"
+    if not plugin.exists():
+        raise ToolchainError(
+            f"找不到 MLIR 插件：{plugin}\n"
+            "  - 先构建插件：make -C mlir all"
+        )
+    return plugin
+
+
+def mlir_to_ll(
+    mlir: Path,
+    ll: Path,
+    plugin: Path | None = None,
+    pipeline: str = DEFAULT_MLIR_PIPELINE,
+) -> Path:
+    """TTIR (.mlir) --mlir-opt(插件)--> LLVM dialect --mlir-translate--> .ll。"""
+    mlir, ll = Path(mlir), Path(ll)
+    if not mlir.exists():
+        raise ToolchainError(f"输入不存在：{mlir}")
+    pl = Path(plugin) if plugin is not None else find_mlir_plugin()
+    opt_cmd = [
+        find_mlir_opt(),
+        f"--load-dialect-plugin={pl}",
+        f"--load-pass-plugin={pl}",
+        f"--pass-pipeline={pipeline}",
+        str(mlir),
+    ]
+    r1 = subprocess.run(opt_cmd, capture_output=True, text=True)
+    if r1.returncode != 0:
+        raise ToolchainError(
+            "mlir-opt 失败：" + " ".join(opt_cmd) + "\n--- stderr ---\n" + (r1.stderr or r1.stdout)[:2000]
+        )
+
+    tr_cmd = [find_mlir_translate(), "--mlir-to-llvmir"]
+    r2 = subprocess.run(tr_cmd, input=r1.stdout, capture_output=True, text=True)
+    if r2.returncode != 0:
+        raise ToolchainError(
+            "mlir-translate 失败：" + " ".join(tr_cmd) + "\n--- stderr ---\n" + (r2.stderr or r2.stdout)[:2000]
+        )
+
+    ll.parent.mkdir(parents=True, exist_ok=True)
+    ll.write_text(r2.stdout, encoding="utf-8")
+    return ll
 
 
 def _check_arch(arch: str) -> str:

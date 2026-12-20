@@ -127,7 +127,7 @@ GPU：libcuda 加载 cubin → launch → 对拍 torch / 对比官方 Triton / n
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | **K0 打通后端** | `.ll → llc → .ptx → ptxas → .cubin → libcuda launch → 对拍` | ✅ 完成（H100 68.4µs） |
-| **K1 定义 IR 并 lowering** | TTIR 方言（类型+6 op+verifier）→ TTGIR（layout 属性 + 线程映射）→ LLVM | 🔵 TTIR 完成；TTGIR/LLVM 待做 |
+| **K1 定义 IR 并 lowering** | TTIR 方言（类型+6 op+verifier）→ TTGIR（layout 属性 + 线程映射）→ LLVM | ✅ CPU 全链路完成（`vector_add` 已编出 `sm_90` PTX；待上 GPU 实跑对拍） |
 | **K2 接前端** | Triton 子集 AST → TTIR 文本（只做解析，不碰 IR） | ⬜ 待 K1 稳定后 |
 | **K3 补优化 pass** | tiling 选择、swizzle 由 bank 模型枚举、多 stage 流水 | ⬜ 待 K2 之后 |
 
@@ -215,7 +215,14 @@ S1 的闭环（每一步都已被验证）：
 - 实测：`make -C mlir convert` 输出的每个 tensor 都带编码；重复转换被拒绝
 - 坑：插件 pass 要走 `--pass-pipeline`；方言需 `getOrLoadDialect`；带 `Option` 的 pass 不可拷贝
 
-下一步：R3 —— TTGIR → LLVM。
+**R3 已完成（2026-12-20）**：`ttgir-to-llvm`（Dialect Conversion 三件套：`TtgirTypeConverter` + `ConversionTarget` + 12 个 `OpConversionPattern`）+ `lit` 测试体系重构：
+
+- **S1**：函数壳（`llvm.func ptx_kernelcc`）、`!ttir.ptr<T> → !llvm.ptr<1>`、`program_id → nvvm.ctaid.{x,y,z}`、标量算术
+- **S2**：`#ttgir.blocked` 布局兑现（`!llvm.struct` 打包/拆包）、`arange`（`tid.x * spt + i`）、`splat`、张量 `cmpi` / `addf`
+- **S3**：`addptr`（`llvm.getelementptr`）、带 mask 保护的 `load` / `store`（`scf.if` + 官方 `convert-scf-to-cf`/`convert-cf-to-llvm`），`make -C mlir ptx` 已吐出完整 `sm_90` `add_kernel` PTX
+- **S4**：补齐 `launch.py` `memcpy_htod`、`toolchain.py` `mlir_to_ll`、端到端上卡脚本 `scripts/gpu_vector_add.py`（默认 `n=4099` 测尾块 mask 边界），并完成首篇差异笔记 `docs/notes/upstream-vs-mine.md`（P4 TTGIR → LLVM）
+
+下一步：上 GPU 实跑 `scripts/gpu_vector_add.py` 验收 K1 闭环，然后进入 K2（Python 前端）。
 **每步回退的代价**：S1~S3 任一步失败，只影响该步；S4 之后的失败才可能需要重排里程碑。
 
 ---

@@ -80,3 +80,24 @@ def test_unsupported_arch_is_rejected_with_guidance():
         assert "H100 = sm_90" in msg and "A100 = sm_80" in msg
     else:
         raise AssertionError("应当拒绝 sm_70")
+
+
+def test_mlir_to_ll_compiles_vector_add():
+    """R3 链路：TTIR (.mlir) -> LLVM IR (.ll)，纯 CPU，有 MLIR 插件即可验证。"""
+    try:
+        tc.find_mlir_opt()
+        tc.find_mlir_translate()
+        tc.find_mlir_plugin()
+    except tc.ToolchainError as e:
+        raise unittest.SkipTest(f"MLIR 插件不可用（{str(e).splitlines()[0]}）")
+
+    src = Path(__file__).resolve().parent.parent / "mlir" / "tests" / "vector_add.ttir.mlir"
+    with tempfile.TemporaryDirectory() as d:
+        ll = tc.mlir_to_ll(src, Path(d) / "vector_add.ll")
+        text = ll.read_text(encoding="utf-8")
+        assert "define ptx_kernel void @add_kernel(" in text
+        assert "@llvm.nvvm.read.ptx.sreg.ctaid.x" in text
+        assert "@llvm.nvvm.read.ptx.sreg.tid.x" in text
+        assert "load float, ptr addrspace(1)" in text
+        assert "fadd float" in text
+        assert "store float" in text

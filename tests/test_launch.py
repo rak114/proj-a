@@ -14,6 +14,8 @@ def test_launch_module_imports():
     assert hasattr(launch, "Driver")
     assert hasattr(launch.Driver, "launch")
     assert hasattr(launch.Driver, "load_module")
+    assert hasattr(launch.Driver, "memcpy_htod")
+    assert hasattr(launch.Driver, "memcpy_dtoh")
 
 
 def test_missing_driver_error_is_actionable():

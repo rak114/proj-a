@@ -53,15 +53,34 @@ class ToolchainError(RuntimeError):
     """工具缺失或调用失败。消息里必须包含下一步该怎么做。"""
 
 
-def find_llc() -> str:
-    for name in ("llc", "llc-19", "llc-18", "llc-17", "llc-16", "llc-15", "llc-14"):
-        p = shutil.which(name)
+_LLVM_PREFIXES = (
+    "/opt/homebrew/opt/llvm@20",
+    "/opt/homebrew/opt/llvm",
+    "/usr/lib/llvm-20",
+    "/usr/lib/llvm-19",
+    "/usr/lib/llvm-18",
+)
+
+
+def _find_llvm_tool(name: str, hint: str, versioned: tuple[str, ...] = ()) -> str:
+    env_root = os.environ.get("LLVM")
+    prefixes = ((env_root,) if env_root else ()) + _LLVM_PREFIXES
+    for prefix in prefixes:
+        cand = Path(prefix) / "bin" / name
+        if cand.exists():
+            return str(cand)
+    for cand_name in (name, *versioned):
+        p = shutil.which(cand_name)
         if p:
             return p
-    raise ToolchainError(
-        "找不到 llc。\n"
-        "  - Mac 上：llc 在容器里，用 `make smoke-cubin`（会自动走 docker）\n"
-        "  - 容器/GPU 机上：apt-get install llvm（Debian 的 llvm 自带 NVPTX 后端）"
+    raise ToolchainError(f"找不到 {name}。\n  - {hint}")
+
+
+def find_llc() -> str:
+    return _find_llvm_tool(
+        "llc",
+        "Mac 上 brew install llvm@20 或容器内跑 `make smoke-cubin`；Linux 上 apt-get install llvm",
+        versioned=("llc-20", "llc-19", "llc-18", "llc-17", "llc-16", "llc-15", "llc-14"),
     )
 
 
@@ -85,23 +104,20 @@ def find_ptxas() -> str:
     )
 
 
-def _find_llvm_tool(name: str, hint: str) -> str:
-    llvm_root = Path(os.environ.get("LLVM", "/opt/homebrew/opt/llvm@20"))
-    cand = llvm_root / "bin" / name
-    if cand.exists():
-        return str(cand)
-    p = shutil.which(name)
-    if p:
-        return p
-    raise ToolchainError(f"找不到 {name}。\n  - {hint}")
-
-
 def find_mlir_opt() -> str:
-    return _find_llvm_tool("mlir-opt", "Mac 上 brew install llvm@20（或设环境变量 LLVM=/path/to/llvm）")
+    return _find_llvm_tool(
+        "mlir-opt",
+        "Mac 上 brew install llvm@20；Linux 上 apt-get install mlir-20-tools libmlir-20-dev（或设 LLVM=/path/to/llvm）",
+        versioned=("mlir-opt-20", "mlir-opt-19", "mlir-opt-18"),
+    )
 
 
 def find_mlir_translate() -> str:
-    return _find_llvm_tool("mlir-translate", "Mac 上 brew install llvm@20（或设环境变量 LLVM=/path/to/llvm）")
+    return _find_llvm_tool(
+        "mlir-translate",
+        "Mac 上 brew install llvm@20；Linux 上 apt-get install mlir-20-tools（或设 LLVM=/path/to/llvm）",
+        versioned=("mlir-translate-20", "mlir-translate-19", "mlir-translate-18"),
+    )
 
 
 def find_mlir_plugin(root: Path | None = None) -> Path:

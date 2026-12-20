@@ -18,16 +18,17 @@ import sys
 import unittest
 from pathlib import Path
 
+from minitriton.runtime import toolchain
+
 ROOT = Path(__file__).resolve().parent.parent
 MLIR = ROOT / "mlir"
 
 
 def _require_mlir_opt() -> str:
-    for cand in ("mlir-opt", "/opt/homebrew/opt/llvm@20/bin/mlir-opt"):
-        p = shutil.which(cand) or (cand if Path(cand).exists() else None)
-        if p:
-            return p
-    raise unittest.SkipTest("找不到 mlir-opt（brew install llvm@20 后可用）")
+    try:
+        return toolchain.find_mlir_opt()
+    except toolchain.ToolchainError as e:
+        raise unittest.SkipTest(str(e).splitlines()[0])
 
 
 def _lit_cmd() -> list[str]:
